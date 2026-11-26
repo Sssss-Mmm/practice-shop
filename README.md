@@ -96,127 +96,50 @@ python3 scripts/load_test_queue.py --users 1000 --workers 100 --polls 1
 
 ## 트러블슈팅
 
-### 결제 승인 중 취소되거나 좌석이 회수되면 돈만 빠져나가는 문제
-**문제**
-`confirmPayment`가 트랜잭션 하나 안에서 Toss 승인 API를 호출하고 있었습니다. 외부 승인과 DB 커밋은 하나로 묶을 수 없어서, 두 가지 경우에 돈은 빠져나갔는데 좌석이 남에게 다시 팔릴 수 있었습니다.
-1. 승인은 성공했는데 그 뒤 커밋이 실패하는 경우: 예약이 `PENDING_PAYMENT`로 남고, 홀드 만료 스케줄러가 좌석을 회수합니다.
-2. 승인 응답을 기다리는 동안 사용자가 예매를 취소하는 경우: 환불 없이 좌석만 풀립니다.
-
-추가로, 외부 응답을 기다리는 동안 DB 커넥션을 계속 잡고 있었습니다.
+### 1. 결제는 됐는데 좌석이 다시 팔리는 문제
+**문제** Toss 승인 API를 트랜잭션 안에서 호출하고 있었습니다. 승인 직후 커밋이 실패하거나 승인 대기 중에 사용자가 취소하면, 돈은 빠져나갔는데 좌석은 풀렸습니다.
 
 **해결**
-- `PENDING_CONFIRM` 상태를 새로 두고, **승인을 시도한다는 사실을 먼저 커밋한 뒤** 외부 API를 호출하게 바꿨습니다. 회수 스케줄러는 `PENDING_PAYMENT`만 대상으로 하기 때문에, 이후 어느 단계에서 죽더라도 좌석은 잠긴 채로 남습니다.
-- `PENDING_CONFIRM` 상태인 예매를 취소하려 하면 `409 PAYMENT_CONFIRM_IN_PROGRESS`를 돌려줍니다.
-- 실패를 원인에 따라 다르게 처리합니다.
-  - Toss가 **명시적으로 거절**한 경우: 승인되지 않은 게 확실하므로 좌석을 바로 되돌립니다.
-  - **타임아웃이나 네트워크 오류**인 경우: 승인됐는지 알 수 없으므로 좌석을 잠근 채로 둡니다. 결제됐을지 모르는 좌석을 다시 파는 것보다 묶어두는 쪽이 피해가 작다고 판단했습니다.
-- 외부 호출을 트랜잭션 밖으로 빼서, 응답을 기다리는 동안 DB 커넥션을 잡고 있지 않게 했습니다.
+- `PENDING_CONFIRM` 상태를 먼저 커밋한 뒤 외부 API를 호출합니다. 이 상태의 좌석은 회수하지 않고, 취소 요청은 `409`로 거절합니다.
+- Toss가 명시적으로 거절하면 좌석을 바로 풀고, 타임아웃이면 잠가 둡니다. 결제됐을 수도 있는 좌석을 다시 파는 것보다 잠시 묶어 두는 편이 피해가 작다고 판단했습니다.
 
-**검증**
-`HoldAndQueueGateTest`로 확인합니다: 승인 중인 예매는 취소가 거절되는지, 거절 응답이면 좌석이 복구되는지, 타임아웃이면 좌석이 유지되는지.
+**검증** `HoldAndQueueGateTest`
 
-### 취소와 결제 승인이 동시에 오면 둘 다 성공하는 문제
-**문제**
-취소, 결제 승인, 홀드 만료 회수 세 경로가 모두 같은 예약 행을 락 없이 읽고 고쳤습니다. 그래서 둘이 같은 `PENDING_PAYMENT`를 동시에 읽으면 서로의 결과를 덮어썼습니다. 그 결과 **"취소됐습니다" 응답이 나갔는데 실제로는 환불 없이 PAID로 확정되는** 경우가 생겼습니다. 이와 별개로, 이미 취소되거나 홀드가 만료된 예약도 결제 승인으로 넘어가고 있었습니다. 좌석이 이미 다른 사람에게 팔린 뒤라면 돈을 받고 그 좌석을 SOLD로 덮어쓰게 됩니다.
+### 2. 취소와 결제 승인이 동시에 둘 다 성공하는 문제
+**문제** 취소, 승인, 홀드 회수가 같은 예약 행을 락 없이 수정했습니다. 그래서 "취소됐습니다" 응답이 나갔는데 실제로는 PAID로 남는 경우가 있었습니다.
 
-**해결**
-- 세 경로의 조회에 행 락(`PESSIMISTIC_WRITE`)을 걸어 하나씩 순서대로 처리되게 했습니다. 락을 기다린 쪽은 바뀐 상태를 보고 판단합니다.
-- 결제 승인은 `PENDING_PAYMENT` 상태에서만 진행합니다. 이미 승인 중이면 `409`(토스 API 중복 호출 방지), 취소나 만료된 예약이면 거절합니다.
+**해결** 세 경로 모두 행 락(`PESSIMISTIC_WRITE`)을 잡게 해서 하나씩 처리되게 했습니다.
 
-**함정: 락을 걸었는데도 테스트가 실패했던 이유**
-처음에는 `findByIdAndUser_Email`에 `@Lock`을 붙였습니다. 그런데 이 쿼리는 users 테이블과 조인합니다. 그래서 Hibernate가 `FOR UPDATE`를 조회에 직접 붙이지 않고, **먼저 락 없이 조회한 뒤 `select id ... for update`로 따로 락을 겁니다**(follow-on locking). 락을 얻은 시점에 손에 든 엔티티는 락을 걸기 전에 읽은 낡은 상태라서 경합이 그대로 남았습니다. SQL 로그를 보고 원인을 찾았고, 조인 없이 id로만 잠근 다음 본인 예약인지는 코드에서 확인하도록 바꿨습니다.
+**함정** 처음엔 락을 걸었는데도 테스트가 실패했습니다. users 테이블과 조인하는 쿼리라서 Hibernate가 락 없이 먼저 읽고 나중에 따로 락을 걸었기 때문입니다(follow-on locking). SQL 로그를 보고 찾았고, id로만 락을 걸도록 바꿨습니다.
 
-**검증**
-`SeatReservationConcurrencyTest`에서 실제 PostgreSQL로 예약 50건에 대해 취소와 승인을 동시에 실행하고, 다음 불변식이 지켜지는지 확인합니다.
-- 취소가 성공했으면 최종 상태는 CANCELLED, 좌석은 AVAILABLE
-- 승인 뒤에 취소된 경우에는 반드시 환불 호출
+**검증** `SeatReservationConcurrencyTest`: 실제 PostgreSQL에서 예약 50건을 동시에 취소·승인합니다. 락을 빼면 실패하는 것도 확인했습니다.
 
-락을 빼면 이 테스트가 실패하는 것도 확인했습니다.
-
-### 승인 응답을 못 받은 결제가 영원히 잠겨 있는 문제
-**문제**
-승인 결과를 모르는 `PENDING_CONFIRM` 건은 좌석을 잠근 채로 두는데, 이걸 풀어 줄 방법이 없었습니다. 게다가 `RestTemplate`에 타임아웃이 아예 없어서, Toss가 응답하지 않으면 요청 스레드가 무한정 묶여 있었습니다. 타임아웃 처리 경로도 실제로는 실행될 일이 없었습니다.
+### 3. 승인 결과를 모르는 결제가 계속 잠겨 있는 문제
+**문제** `PENDING_CONFIRM` 건을 풀어 줄 방법이 없었습니다. 게다가 `RestTemplate`에 타임아웃이 없어서 Toss가 응답하지 않으면 스레드가 무한정 기다렸습니다.
 
 **해결**
-- `RestTemplate`에 타임아웃을 걸었습니다(연결 5초, 읽기 30초).
-- 대사 스케줄러 `reconcilePendingConfirms`를 추가했습니다. 승인을 요청한 지 1분(읽기 타임아웃의 2배)이 지나도 `PENDING_CONFIRM`인 건을 Toss 결제 조회 API(`GET /v1/payments/orders/{orderId}`)로 확인해서 처리합니다.
+- 타임아웃을 걸었습니다(연결 5초, 읽기 30초).
+- 대사 스케줄러를 추가했습니다. 1분이 지나도 `PENDING_CONFIRM`인 건은 Toss 조회 API로 확인해서, `DONE`이면 확정하고 실패나 만료면 되돌립니다. 금액이 다르면 에러 로그만 남기고 사람이 확인합니다.
+- 늦게 온 승인 응답과 스케줄러가 같은 건을 동시에 확정해도 결제 기록은 한 번만 남습니다.
 
-  | Toss 결제 상태 | 처리 |
-  | --- | --- |
-  | `DONE`이고 금액 일치 | 예매 확정 |
-  | `ABORTED` · `EXPIRED` · `CANCELED` · 결제 없음(404) | 결제 대기로 되돌림 → 홀드 만료 회수에 맡김 |
-  | 진행 중, 조회 실패 | 다음 주기에 다시 확인 |
-  | 금액 불일치 | 확정하지 않고 에러 로그(사람이 확인) |
+**검증** `PaymentReconcileTest`
 
-- 확정과 되돌리기는 `PENDING_CONFIRM` 상태일 때만 반영되게 막았습니다. 승인 응답이 늦게 도착해서 대사와 같은 건을 동시에 확정하려 해도 **결제 기록과 누적 금액이 한 번만** 들어갑니다.
+### 4. 대기열 토큰을 남에게 넘길 수 있는 문제
+**문제** 토큰이 사용자와 묶여 있지 않아서, 봇이 토큰을 대량으로 받아 다른 계정에 넘길 수 있었습니다.
 
-**검증**
-`PaymentReconcileTest`에서 상태별 처리를 확인합니다. Toss 승인 호출이 걸려 있는 사이에 대사가 먼저 확정하는 상황도 재현했고, 상태 확인을 빼면 이 테스트가 실패하는 것을 확인했습니다.
+**해결** 대기열 진입에 로그인을 필수로 바꾸고, 예매할 때 토큰 주인과 로그인한 사용자가 같은지 확인합니다.
 
-### 대기열 토큰을 남에게 넘길 수 있는 문제
-**문제**
-대기열 토큰이 사용자와 묶여 있지 않았습니다. 예매 API는 토큰이 ready 상태인지만 확인했고, 진입 API는 로그인 없이도 `?userId=`로 아무 이름이나 받았습니다. 그래서 봇이 토큰을 무한정 받아 다른 계정에 넘기거나 팔 수 있었습니다.
-
-**해결**
-- 대기열 진입에 로그인을 필수로 하고, 토큰에 로그인한 사용자를 기록합니다.
-- 예매할 때 토큰 주인과 로그인한 사용자가 다르면 거절합니다.
-- 부하 테스트 때만 `queue.load-test-mode=true`로 `?userId=` 진입을 허용합니다(기본값 off, `loadtest:` 접두어로 실제 계정과 구분).
-
-**남은 과제**
-같은 계정이 대기열에 여러 번 들어와 앞 순번을 노리는 것은 아직 막지 않습니다. 계정당 이벤트별로 토큰을 하나만 두는 처리가 다음 단계입니다.
+**남은 과제** 한 계정이 대기열에 여러 번 들어오는 것은 아직 막지 못했습니다.
 
 ## 구조
 
-```mermaid
-graph TD
-    Client["브라우저 (React)"] -->|HTTP / WebSocket| App["Spring Boot"]
-    App --> DB[("PostgreSQL")]
-    App -->|대기열| Redis[("Redis")]
-    App -->|결제 승인·조회| Toss["Toss Payments"]
-    App -->|질문| RAG["FastAPI (RAG)"]
-    RAG --> Chroma[("ChromaDB")]
-    RAG --> OpenAI["OpenAI"]
-```
+<img src="docs/images/00-architecture.png" width="860">
+
+주황색으로 표시한 대기열, 예매, 결제가 이 프로젝트에서 가장 공들인 부분입니다. 원본 SVG는 `docs/images/`에 있습니다.
 
 주요 테이블 관계:
 
-```mermaid
-erDiagram
-    Users ||--o{ Reservation : makes
-    Users {
-        Long id
-        String email
-        String name
-        Role role
-    }
-
-    Reservation ||--|{ ReservationSeat : contains
-    Reservation {
-        Long id
-        String orderId
-        int totalPrice
-        Status status
-    }
-
-    Event ||--|{ Showtime : has
-    Event {
-        Long id
-        String title
-        LocalDate date
-    }
-
-    Showtime ||--o{ SeatInventory : manages
-    
-    Venue ||--|{ Event : hosts
-    Venue ||--|{ Seat : contains
-    
-    Seat ||--o{ ReservationSeat : mapped_to
-    Seat {
-        Long id
-        String seatNumber
-        String section
-    }
-```
+<img src="docs/images/00-erd.png" width="860">
 
 ```text
 src/main/java/com/example/practice_shop
