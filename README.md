@@ -1,141 +1,66 @@
 # Practice Shop
 
-**Practice Shop**은 Spring Boot와 React를 기반으로 구축된 대규모 트래픽 처리를 위한 티켓팅 및 이커머스 실습 프로젝트입니다.
-실제 서비스 환경을 모방하여 **대기열 시스템**, **실시간 좌석 선점**, **결제 시스템 연동**, **AI 기반 질의응답(RAG)** 등 고난이도 기능을 구현하였습니다.
+공연 티켓 예매 서비스입니다. 인기 공연 오픈 때처럼 사람이 한꺼번에 몰리는 상황을 가정하고 만들었습니다.
 
----
+화면을 많이 만드는 것보다 **좌석 하나가 두 번 팔리지 않는 것**, **돈은 나갔는데 좌석이 없는 상황이 생기지 않는 것**에 시간을 더 썼습니다. 그래서 이 README도 기능 목록보다 [트러블슈팅](#트러블슈팅)과 [검증](#검증) 쪽이 깁니다.
 
-## 📸 시연 (Demo)
+- 백엔드: Spring Boot 3.5, Java 17, PostgreSQL 15, Redis 7
+- 프론트: React 19, MUI 7
+- 결제: Toss Payments
+- 기타: 문서 기반 질의응답 챗봇(FastAPI + LangChain + ChromaDB)
 
-> 로컬에서 실제로 실행해 캡처한 화면입니다. 공연과 포스터는 시연용으로 만든 가상 데이터입니다.
+## 시연
 
-### 1. 메인 · 공연 상세
+로컬에서 직접 실행해서 캡처했습니다. 공연과 포스터는 시연용으로 만든 가상 데이터입니다.
+
+### 메인, 공연 상세
+
 | 메인 | 공연 상세 · 회차 선택 |
 | --- | --- |
 | <img src="docs/images/01-home.png" width="420"> | <img src="docs/images/02-event-detail.png" width="420"> |
 
-### 2. 대기열
-예매 버튼을 누르면 Redis 대기열에 들어갑니다. 아래는 2,000명이 먼저 진입한 상태에서 들어갔을 때의 화면이고, 순번이 오면 좌석 선택 화면으로 자동 이동합니다.
+### 대기열
+
+예매 버튼을 누르면 바로 좌석 화면으로 가지 않고 Redis 대기열에 먼저 들어갑니다. 아래는 2,000명이 먼저 들어가 있는 상태에서 진입한 화면입니다. 순번이 오면 좌석 선택 화면으로 자동으로 넘어갑니다.
 
 <img src="docs/images/03-queue.png" width="420">
 
-### 3. 실시간 좌석 선점
-좌석을 고르는 중에 다른 사용자가 **C5·C6**을 예매하자, 새로고침 없이 WebSocket(STOMP)으로 바로 '예매 완료'로 바뀌었습니다.
+### 실시간 좌석 반영
 
-| 좌석 선택 중 | 다른 사용자가 C5·C6 예매 직후 |
+좌석을 고르고 있는 사이에 다른 계정으로 C5·C6을 예매했습니다. 새로고침하지 않아도 WebSocket(STOMP)으로 받아서 바로 '예매 완료'로 바뀝니다.
+
+| 좌석 선택 중 | 다른 사용자가 C5·C6 예매한 직후 |
 | --- | --- |
 | <img src="docs/images/04-seats-selected.png" width="420"> | <img src="docs/images/05-seats-realtime.png" width="420"> |
 
-### 4. 예매 내역 · 관리자 · API 문서
-| 나의 예매 내역 | 관리자 올인원 등록 | Swagger |
+### 예매 내역, 관리자, API 문서
+
+| 나의 예매 내역 | 관리자 일괄 등록 | Swagger |
 | --- | --- | --- |
 | <img src="docs/images/06-my-tickets.png" width="280"> | <img src="docs/images/07-admin-wizard.png" width="280"> | <img src="docs/images/08-swagger.png" width="280"> |
 
----
+## 예매 흐름
 
-## 🏗 아키텍처 (Architecture)
-
-### 시스템 아키텍처
-```mermaid
-graph TD
-    User["Client (Browser)"] -->|HTTP/WebSocket| LB["Gateway / Load Balancer"]
-    LB -->|API Request| WebServer["Spring Boot Server"]
-    
-    subgraph "Service Layer"
-        WebServer -->|Auth| Security["Spring Security & JWT"]
-        WebServer -->|Logic| Service["Business Logic"]
-        WebServer -->|Payment| Strategy["Payment Strategy"]
-        
-        Service -->|AI Query| RAG["RAG Service (FastAPI)"]
-    end
-    
-    subgraph "Data & Infra"
-        Service -->|Data| DB[("PostgreSQL")]
-        Service -->|Queue & Cache| Redis[("Redis")]
-        Strategy -->|External API| Toss["Toss Payments API"]
-        RAG -->|Vector Store| Chroma[("ChromaDB")]
-        RAG -->|LLM| OpenAI["OpenAI GPT"]
-    end
+```
+대기열 진입 ─▶ 순번 대기 ─▶ 입장 토큰 발급 ─▶ 좌석 선택(10분 홀드) ─▶ 결제 승인 ─▶ 예매 확정
+                                                   │                      │
+                                        10분 지나면 자동 회수      응답 없으면 대사 스케줄러가 확인
 ```
 
----
+- **대기열**: Redis sorted set으로 순번을 관리합니다. `QueueWorker`가 2초마다 앞에서부터 300명씩 입장시킵니다. 토큰은 로그인한 사용자에 묶여 있어서 다른 계정에 넘겨도 쓸 수 없습니다.
+- **좌석 홀드**: 좌석을 고르면 10분 동안 잡아 둡니다. 결제하지 않으면 스케줄러가 1분마다 만료된 홀드를 풀어 줍니다.
+- **동시성**: 좌석 재고와 예약 행은 비관적 락(`SELECT ... FOR UPDATE`)으로 잠급니다. 같은 좌석에 100명이 동시에 들어와도 1건만 성공합니다.
+- **결제**: Toss 승인 API를 트랜잭션 밖에서 호출합니다. 승인 결과를 모르는 건은 좌석을 잠가 두고, 대사 스케줄러가 Toss에 조회해서 확정하거나 되돌립니다.
+- **실시간 반영**: 좌석 상태가 바뀌면 트랜잭션이 커밋된 뒤에 STOMP로 브로드캐스트합니다. 롤백된 변경이 화면에 먼저 보이는 일을 막으려고 커밋 이후로 미뤘습니다.
 
-## 🛠 기술 스택 (Tech Stack)
+그 밖에 만든 것:
 
-| Category | Technology | Description |
-| --- | --- | --- |
-| **Backend** | **Java 17** | 주요 언어 |
-| | **Spring Boot 3.5.7** | 웹 프레임워크 |
-| | **Spring Data JPA** | ORM (Hibernate) |
-| | **Spring Security** | 인증/인가 (JWT, OAuth2) |
-| | **Redis** | 대기열 관리, 캐싱 |
-| | **PostgreSQL** | 메인 데이터베이스 |
-| | **Swagger (OpenAPI)** | API 문서화 |
-| **Frontend** | **React 19** | UI 라이브러리 |
-| | **Material UI v7** | UI 컴포넌트 |
-| | **Zustand / Context** | 상태 관리 |
-| | **SockJS & StompJS** | 실시간 통신 |
-| **AI / RAG** | **FastAPI** | RAG 서비스 서버 |
-| | **LangChain** | LLM 프레임워크 |
-| | **ChromaDB** | 벡터 데이터베이스 |
-| **Infra** | **Docker** | 컨테이너화 |
-| | **Docker Compose** | 멀티 컨테이너 오케스트레이션 |
-| | **PgAdmin** | DB 관리 도구 |
+- JWT(Access/Refresh) 로그인, Google OAuth2 로그인, USER/ADMIN 권한
+- 공연 검색(키워드, 카테고리), 리뷰와 별점
+- 관리자 페이지: 공연·공연장·회차를 한 화면에서 등록, 구역·좌석 일괄 생성, 좌석 배치 편집
+- 문서 기반 챗봇: 운영 문서를 ChromaDB에 넣어 두고, 질문과 가까운 문서를 찾아 GPT-3.5로 답변
 
----
-
-## ✨ 주요 기능 (Key Features)
-
-### 1. 사용자 인증 (Authentication)
-- **JWT 기반 인증**: Access Token & Refresh Token 전략 사용.
-- **OAuth2 소셜 로그인**: Google 로그인 지원.
-- **보안**: Password 암호화, Role 기반 권한 제어 (USER, ADMIN).
-
-### 2. 🚦 대기열 시스템 (Queue System)
-트래픽 폭주로 인한 서버 다운을 방지하기 위해 **Redis 기반의 대기열 시스템**을 도입했습니다.
-- **진입 제어**: API 요청 전 대기열 토큰 발급.
-- **순차 처리**:
-    - `Active Queue`: 실제 트래픽을 처리하는 큐.
-    - `Waiting Queue`: 대기 중인 유저 큐.
-    - **Queue Worker**: `QueueWorker`가 주기적(2000ms)으로 `Waiting Queue`에서 일정 수량(Default 50)을 `Active Queue`로 승격시킵니다.
-- **Poling**: 클라이언트에서 주기적으로 대기 순번 확인.
-
-### 3. 예약 및 실시간 좌석 (Ticketing & Realtime Seats)
-- **복잡한 예약 로직**: 공연 -> 회차 -> 구역 -> 좌석 선택 흐름.
-- **실시간 동기화**: WebSocket(STOMP)을 이용하여 다른 유저가 좌석을 선택하면 **실시간으로 '선점됨' 상태 반영**.
-- **동시성 제어**: 좌석 재고 조회 시 비관적 락(`SELECT ... FOR UPDATE`)으로 같은 좌석의 중복 예약 차단. 아래 [검증](#-검증-verification) 참고.
-
-### 4. 결제 시스템 (Payment)
-- **Strategy Pattern 적용**: 결제 수단(토스 페이먼츠 등) 추가에 유연한 구조로 리팩토링.
-- **Toss Payments 연동**: 실제 결제 승인 및 취소 프로세스 구현.
-- **트랜잭션 보장**: 결제 실패 또는 유저 취소 시 **자동 환불 및 좌석 점유 해제**.
-
-### 5. 관리자 (Admin)
-- **통합 마법사 (Wizard)**: 공연, 공연장, 회차를 한 번에 등록하는 올인원 페이지.
-- **CMS**:
-    - **공연 관리**: Event CRUD.
-    - **공연장 관리**: Venue CRUD.
-    - **회차 관리**: Showtime CRUD.
-    - **좌석 관리**: 구역(Section) 및 좌석(Seat) 배치 관리.
-    - **좌석 매퍼**: 시각적 좌석 배치 도구.
-- **Batch Processing**: 대량의 좌석 데이터 일괄 생성 지원.
-
-### 6. 검색 및 API 문서 (Search & Docs)
-- **다양한 검색 조건**: 검색어(Keyword), 카테고리(Category)를 통한 정밀한 검색 지원.
-- **Swagger UI**: `/swagger-ui.html`을 통해 API 명세 확인 및 테스트 가능.
-
-### 7. 리뷰 및 평점 (Reviews & Ratings)
-- **별점 시스템**: 1~5점 척도의 직관적인 별점 기능.
-- **생생한 후기**: 공연 관람 후 상세한 텍스트 후기 작성 가능.
-- **작성 자격 검증**: 로그인한 사용자만 리뷰 작성 가능 (향후 예매 내역 연동 예정).
-
-### 8. 🤖 AI Assistant (RAG)
-- **질의응답 시스템**: 프로젝트 관련 문서(매뉴얼, 정책 등)를 기반으로 사용자 질문에 답변.
-- **Vector Search**: ChromaDB를 사용하여 관련성 높은 문서를 검색 후 GPT-3.5가 답변 생성.
-
----
-
-## ✅ 검증 (Verification)
+## 검증
 
 ### 좌석 동시 예매 테스트
 `SeatReservationConcurrencyTest`는 Testcontainers로 실제 PostgreSQL 15를 띄워서 실행합니다(Docker 필요). 100개 스레드가 같은 좌석을 동시에 예매합니다.
@@ -169,7 +94,7 @@ python3 scripts/load_test_queue.py --users 1000 --workers 100 --polls 1
 
 ---
 
-## 🔧 트러블슈팅 (Troubleshooting)
+## 트러블슈팅
 
 ### 결제 승인 중 취소되거나 좌석이 회수되면 돈만 빠져나가는 문제
 **문제**
@@ -240,38 +165,20 @@ python3 scripts/load_test_queue.py --users 1000 --workers 100 --polls 1
 **남은 과제**
 같은 계정이 대기열에 여러 번 들어와 앞 순번을 노리는 것은 아직 막지 않습니다. 계정당 이벤트별로 토큰을 하나만 두는 처리가 다음 단계입니다.
 
----
+## 구조
 
-## 🗂 폴더 구조 (Project Structure)
-
-핵심 비즈니스 로직이 위치한 `src` 디렉토리 구조입니다.
-
-```text
-src
-├── main
-│   ├── java
-│   │   └── com.example.practice_shop
-│   │       ├── config          # 설정 (Security, Swagger, WebSocket 등)
-│   │       ├── constant        # Enums (Role, Status 등)
-│   │       ├── controller      # API 엔드포인트
-│   │       ├── dtos            # 데이터 전송 객체
-│   │       ├── entity          # DB 엔티티 (JPA)
-│   │       ├── exception       # 전역 예외 처리
-│   │       ├── integration     # 외부 연동 (결제, RAG 등)
-│   │       ├── repository      # DB 접근 계층
-│   │       ├── security        # 인증/인가 (JWT, OAuth2 핸들러)
-│   │       └── service         # 비즈니스 로직
-│   └── resources
-│       ├── static              # 정적 리소스
-│       └── application.yml     # 설정 파일
-└── test                        # JUnit & Mockito 테스트
+```mermaid
+graph TD
+    Client["브라우저 (React)"] -->|HTTP / WebSocket| App["Spring Boot"]
+    App --> DB[("PostgreSQL")]
+    App -->|대기열| Redis[("Redis")]
+    App -->|결제 승인·조회| Toss["Toss Payments"]
+    App -->|질문| RAG["FastAPI (RAG)"]
+    RAG --> Chroma[("ChromaDB")]
+    RAG --> OpenAI["OpenAI"]
 ```
 
----
-
-## 💾 데이터베이스 설계 (ERD)
-
-주요 엔티티 간의 관계도입니다.
+주요 테이블 관계:
 
 ```mermaid
 erDiagram
@@ -311,59 +218,51 @@ erDiagram
     }
 ```
 
----
+```text
+src/main/java/com/example/practice_shop
+├── config        Security, Swagger, WebSocket 설정
+├── controller
+├── service       예매·대기열·결제 로직 (TicketingService, QueueService, QueueWorker)
+├── repository
+├── entity
+├── integration   Toss, RAG 서버 호출
+└── security      JWT, OAuth2
+```
 
-## 🚀 시작하기 (Getting Started)
+## 실행
 
-### 1. 환경 변수 설정 (.env)
-프로젝트 루트에 `.env` 파일을 생성해주세요.
+### Docker Compose
+
+루트에 `.env`를 만듭니다.
 
 ```properties
 POSTGRES_USER=postgres
 POSTGRES_PASSWORD=your_password
+POSTGRES_DB=shop
 DB_URL=jdbc:postgresql://db:5432/shop
-JWT_SECRET=your_secure_jwt_secret
+DB_USERNAME=postgres
+DB_PASSWORD=your_password
+JWT_SECRET=your_jwt_secret
 GOOGLE_CLIENT_ID=your_client_id
 GOOGLE_CLIENT_SECRET=your_client_secret
-TOSS_SECRET_KEY=your_toss_payments_key
-
-# RAG Service (Optional)
-OPENAI_API_KEY=your_openai_api_key
+TOSS_SECRET_KEY=your_toss_secret_key
+OPENAI_API_KEY=your_openai_api_key   # 챗봇을 쓸 때만
 ```
 
-### 2. 실행 (Docker Compose)
-가장 간편한 실행 방법입니다. DB, Redis, App을 모두 실행합니다.
 ```bash
 docker-compose up -d --build
 ```
-- **Backend**: `http://localhost:8084`
-- **Swagger UI**: `http://localhost:8084/swagger-ui.html`
-- **PgAdmin**: `http://localhost:5050` (Email: `admin@local.com` / PW: `admin`)
 
-### 3. 로컬 실행 (Manual)
-**Backend**
-```bash
-./gradlew bootRun
-```
-**Frontend**
-```bash
-cd practice-shop-frontend
-npm install && npm start
-```
-**RAG Service (Python)**
-```bash
-cd practice-shop-rag
-pip install -r requirements.txt
-python main.py
-```
-- **RAG API**: `http://localhost:8000/docs`
+DB, Redis, 백엔드가 뜹니다.
 
-### 4. 대기열 부하 테스트 (Load Testing)
-대기열 시스템의 성능을 검증하기 위한 Python 스크립트가 제공됩니다.
+- 백엔드: http://localhost:8084
+- Swagger: http://localhost:8084/swagger-ui.html
+- PgAdmin: http://localhost:5050 (`admin@local.com` / `admin`)
+
+### 따로 실행
+
 ```bash
-# 별도 의존성 없이 표준 라이브러리만으로 실행됩니다.
-# 서버는 --queue.load-test-mode=true 로 띄워야 합니다. (기본 모드는 대기열 진입에 로그인 필요)
-python3 scripts/load_test_queue.py --users 200 --event 1
+./gradlew bootRun                                         # 백엔드
+cd practice-shop-frontend && npm install && npm start     # 프론트
+cd practice-shop-rag && pip install -r requirements.txt && python main.py   # 챗봇 (http://localhost:8000/docs)
 ```
-- 다수의 쓰레드를 생성하여 대기열 진입(`enter`) 후 입장 가능(`ready`)까지 순번을 폴링하는 시나리오를 시뮬레이션합니다.
-- 옵션: `--url`(기본 `http://localhost:8084`), `--users`, `--workers`, `--polls` 등. `--help`로 전체 확인.
